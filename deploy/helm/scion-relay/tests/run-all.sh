@@ -126,6 +126,58 @@ else
   fail "relay-settings and relay-tls Secret volumes missing defaultMode: 0440"
 fi
 
+# Issue #7309: no uid-0 emptyDir shadowing /home/scion/.scion (breaks scionfs.PolicyPrivateState).
+# Extract the relay Deployment only so cloud-sql-proxy checks stay scoped.
+#
+# ro_mount_item <item name> <mountPath> reads a manifest on stdin and succeeds
+# only if one YAML list item carries `name: <item name>`, `mountPath:
+# "<mountPath>"` and `readOnly: true` as its own keys, in any order (a fixed
+# grep -A2 window assumes key order and line distance). An item ends at the next
+# line indented at or left of its dash (the next `- name:` sibling, or a dedent
+# such as `volumes:`), and each item is judged on its own: a readOnly on a
+# neighbouring mount cannot satisfy it, and the same-named entry under volumes:
+# cannot reset it.
+ro_mount_item() {
+  awk -v want_name="$1" -v want_path="$2" '
+    function close_items(col_min) {
+      while (n > 0 && col[n] >= col_min) {
+        if (nm[n] && mp[n] && ro[n]) ok = 1
+        n--
+      }
+    }
+    /^ *$/ { next }
+    {
+      match($0, /^ */); ind = RLENGTH
+      close_items(ind)
+      rest = substr($0, ind + 1)
+      if (substr(rest, 1, 2) == "- ") {
+        n++; col[n] = ind; nm[n] = 0; mp[n] = 0; ro[n] = 0
+        rest = substr(rest, 3); ind += 2
+      }
+      if (n > 0 && ind == col[n] + 2) {
+        sub(/ +$/, "", rest)
+        if (rest == "name: " want_name) nm[n] = 1
+        if (rest == "mountPath: \"" want_path "\"") mp[n] = 1
+        if (rest ~ /^readOnly: *true$/) ro[n] = 1
+      }
+    }
+    END { close_items(0); exit !ok }'
+}
+RELAY_DEP="${TMP_DIR}/relay-dep-only.yaml"
+awk '/^---$/{if(doc ~ /kind: Deployment/) print doc; doc=""; next} {doc = doc $0 "\n"} END{if(doc ~ /kind: Deployment/) print doc}' "${TF_OUT}" >"${RELAY_DEP}"
+if ! grep -qE 'name: scion-home$' "${RELAY_DEP}" \
+   && ! grep -qF 'emptyDir:' "${RELAY_DEP}" \
+   && ! grep -qF 'mountPath: "/home/scion/.scion"' "${RELAY_DEP}" \
+   && ! grep -qF 'mountPath: "/home/scion"' "${RELAY_DEP}" \
+   && grep -qF 'mountPath: "/home/scion/.scion/settings.yaml"' "${RELAY_DEP}" \
+   && grep -qF 'subPath: settings.yaml' "${RELAY_DEP}" \
+   && ro_mount_item relay-settings /home/scion/.scion/settings.yaml <"${RELAY_DEP}" \
+   && ! awk '/^        - name: relay$/{in_r=1; next} in_r && /^        - name: |^      volumes:/{in_r=0} in_r' "${RELAY_DEP}" | grep -qE 'readOnlyRootFilesystem: *true'; then
+  pass "relay Deployment omits scion-home emptyDir over /home/scion/.scion, keeps rootfs writable, and mounts settings.yaml subPath read-only"
+else
+  fail "relay Deployment must not mount scion-home emptyDir over /home/scion/.scion (breaks scionfs.PolicyPrivateState)"
+fi
+
 # Settings isolation: no hub session secret, OAuth, GCS, or Secret Manager backend.
 if grep -qE 'session_secret|oauth|storage:|gcpsm|secret_manager' "${TF_OUT}"; then
   fail "relay settings leaked hub-only config keys"
